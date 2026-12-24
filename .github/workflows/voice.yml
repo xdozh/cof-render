@@ -1,0 +1,73 @@
+name: voice
+on:
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: "batch file under batches/, e.g. batches/voice-20261224.txt"
+        required: true
+      shards:
+        description: "parallel jobs (max 20)"
+        default: "20"
+run-name: voice ${{ inputs.batch }}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.p.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        env: { BATCH: "${{ inputs.batch }}", S: "${{ inputs.shards }}" }
+        run: |
+          n=$(grep -c . "$BATCH"); s=$S; [ $n -lt $s ] && s=$n; [ $s -gt 20 ] && s=20
+          echo "shards=$(seq -s, 0 $((s-1)) | sed 's/.*/[&]/')" >> $GITHUB_OUTPUT
+  voice:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    env:
+      BATCH: ${{ inputs.batch }}
+      BASE: https://cofsuya.vercel.app/factory-media/voice-inputs
+      TOTAL: ${{ strategy.job-total }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip, cache-dependency-path: .github/workflows/voice.yml }
+      - name: deps
+        run: |
+          t=$(date +%s)
+          pip install -q torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -q soundfile "numpy<2.3" "parler-tts @ https://github.com/huggingface/parler-tts/archive/refs/heads/main.zip"
+          pip install -q -U "protobuf>=5.28"
+          echo "pip $(( $(date +%s)-t ))s"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-ai4bharat-indic-parler-tts
+      - name: voice
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          FACTORY_BUILD: out
+        run: |
+          export OMP_NUM_THREADS=$(nproc) MKL_NUM_THREADS=$(nproc)
+          mkdir -p eps out; files=()
+          for id in $(grep . "$BATCH" | awk -v n=$TOTAL -v k=${{ matrix.shard }} 'NR%n==k'); do
+            curl -fsSL --retry 3 --retry-all-errors -o "eps/$id.json" "$BASE/$id.json" && files+=("eps/$id.json") || echo "::warning::$id download failed"
+          done
+          [ ${#files[@]} -gt 0 ] || exit 0
+          t=$(date +%s)
+          python tools/voice.py "${files[@]}"
+          echo "voiced ${#files[@]} eps in $(( $(date +%s)-t ))s on $(nproc) cores"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voice-${{ matrix.shard }}
+          path: |
+            out/*/audio
+            out/*/timing.json
+          retention-days: 3
+          if-no-files-found: ignore
