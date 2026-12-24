@@ -42,8 +42,10 @@ jobs:
         run: |
           t=$(date +%s)
           pip install -q torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
-          pip install -q soundfile "numpy<2.3" "parler-tts @ https://github.com/huggingface/parler-tts/archive/refs/heads/main.zip"
+          # torch pinned again so parler's deps can't swap in a newer PyPI torch (broke dac's torch.jit.script)
+          pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch==2.6.0 soundfile "numpy<2.3" "parler-tts @ https://github.com/huggingface/parler-tts/archive/refs/heads/main.zip"
           pip install -q -U "protobuf>=5.28"
+          python -c "import torch; print(torch.__version__)"
           echo "pip $(( $(date +%s)-t ))s"
       - uses: actions/cache@v4
         with:
