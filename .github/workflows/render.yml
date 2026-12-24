@@ -1,0 +1,70 @@
+name: render
+on:
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: "batch file under batches/, e.g. batches/b001.txt"
+        required: true
+      shards:
+        description: "parallel jobs (max 20)"
+        default: "20"
+run-name: render ${{ inputs.batch }}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.p.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        env: { BATCH: "${{ inputs.batch }}", S: "${{ inputs.shards }}" }
+        run: |
+          n=$(grep -c . "$BATCH"); s=$S; [ $n -lt $s ] && s=$n; [ $s -gt 20 ] && s=20
+          echo "shards=$(seq -s, 0 $((s-1)) | sed 's/.*/[&]/')" >> $GITHUB_OUTPUT
+          echo "count=$s"
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    env:
+      BATCH: ${{ inputs.batch }}
+      BASE: https://cofsuya.vercel.app/factory-media/inputs
+      TOTAL: ${{ strategy.job-total }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci --no-audit --no-fund --loglevel=error
+      - uses: actions/cache@v4
+        with:
+          path: node_modules/.remotion
+          key: remotion-browser-${{ hashFiles('package-lock.json') }}
+      - run: npx remotion browser ensure
+      - name: render
+        run: |
+          mkdir -p out pub
+          grep . "$BATCH" | awk -v n=$TOTAL -v k=${{ matrix.shard }} 'NR%n==k' | while read -r id; do
+            t=$(date +%s); mkdir -p "pub/$id"
+            if ! curl -fsSL --retry 3 --retry-all-errors -o "pub/$id/props.json" "$BASE/$id/props.json" ||
+               ! curl -fsSL --retry 3 --retry-all-errors -o "pub/$id/mix.wav" "$BASE/$id/mix.wav"; then echo "::warning::$id download failed"; continue; fi
+            if npx remotion render src/index.ts Short "out/$id.mp4" --props="pub/$id/props.json" --public-dir=pub \
+                 --concurrency=4 --crf=26 --log=error < /dev/null; then
+              want=$(jq .total "pub/$id/props.json"); got=$(npx remotion ffprobe -v error -show_entries format=duration -of csv=p=0 "out/$id.mp4")
+              # video = narration + ~2.5s lead/tail; reject anything shorter than the narration itself
+              if awk -v g="$got" -v w="$want" 'BEGIN{exit !(g+0 >= w+0)}'; then echo "$id ok ${got}s render $(( $(date +%s)-t ))s"
+              else echo "::warning::$id duration $got < $want"; rm -f "out/$id.mp4"; fi
+            else echo "::warning::$id render failed"; rm -f "out/$id.mp4"; fi
+            rm -rf "pub/$id"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mp4-${{ matrix.shard }}
+          path: out/*.mp4
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: ignore
