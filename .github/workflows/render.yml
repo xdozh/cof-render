@@ -8,6 +8,9 @@ on:
       shards:
         description: "parallel jobs (max 20)"
         default: "20"
+      host:
+        description: "server tunnel host; set = mix on runner from voice tarballs and upload mp4s straight to the server"
+        default: ""
 run-name: render ${{ inputs.batch }}
 jobs:
   plan:
@@ -35,6 +38,7 @@ jobs:
       BATCH: ${{ inputs.batch }}
       BASE: https://cofsuya.vercel.app/factory-media/inputs
       TOTAL: ${{ strategy.job-total }}
+      HOST: ${{ inputs.host }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -45,18 +49,43 @@ jobs:
           path: node_modules/.remotion
           key: remotion-browser-${{ hashFiles('package-lock.json') }}
       - run: npx remotion browser ensure
+      - if: inputs.host != ''
+        uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - if: inputs.host != ''
+        name: mixer + uploader setup
+        env: { KEY: "${{ secrets.SERVER_UPLOAD_KEY }}" }
+        run: |
+          pip install -q numpy soundfile
+          curl -fsSL --retry 3 -o $HOME/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x $HOME/cloudflared
+          install -m 600 /dev/null ~/upload_key && printf '%s\n' "$KEY" > ~/upload_key
       - name: render
         run: |
           mkdir -p out pub
           grep . "$BATCH" | awk -v n=$TOTAL -v k=${{ matrix.shard }} 'NR%n==k' | while read -r id; do
             t=$(date +%s); mkdir -p "pub/$id"
-            if ! curl -fsSL --retry 3 --retry-all-errors -o "pub/$id/props.json" "$BASE/$id/props.json" ||
+            if [ -n "$HOST" ]; then
+              # voice tarball (timing.json + audio/ + episode json) -> mix here, exactly like the Mac's mix.py
+              if ! curl -fsSL --retry 3 --retry-all-errors -o v.tar "$BASE/$id.tar" || ! tar -xf v.tar -C mixer/factory ||
+                 ! python mixer/factory/mix.py "$id" > /dev/null; then echo "::warning::$id mix failed"; rm -f v.tar; continue; fi
+              cp "mixer/factory/build/$id/props.json" "mixer/factory/remotion/public/$id/mix.wav" "pub/$id/"
+              rm -rf v.tar "mixer/factory/build/$id" "mixer/factory/remotion/public/$id" "mixer/factory/episodes/out/$id.json"
+            elif ! curl -fsSL --retry 3 --retry-all-errors -o "pub/$id/props.json" "$BASE/$id/props.json" ||
                ! curl -fsSL --retry 3 --retry-all-errors -o "pub/$id/mix.wav" "$BASE/$id/mix.wav"; then echo "::warning::$id download failed"; continue; fi
             if npx remotion render src/index.ts Short "out/$id.mp4" --props="pub/$id/props.json" --public-dir=pub \
                  --concurrency=4 --crf=26 --log=error < /dev/null; then
               want=$(jq .total "pub/$id/props.json"); got=$(npx remotion ffprobe -v error -show_entries format=duration -of csv=p=0 "out/$id.mp4")
               # video = narration + ~2.5s lead/tail; reject anything shorter than the narration itself
               if awk -v g="$got" -v w="$want" 'BEGIN{exit !(g+0 >= w+0)}'; then echo "$id ok ${got}s render $(( $(date +%s)-t ))s"
+                # straight to the server; on failure the mp4 stays in out/ and ships as an artifact instead
+                if [ -n "$HOST" ]; then
+                  for try in 1 2 3 4 5; do
+                    ssh -i ~/upload_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o HostKeyAlias=content-factory-server \
+                      -o ProxyCommand="$HOME/cloudflared access ssh --hostname $HOST" "psstec@$HOST" "$id.mp4" < "out/$id.mp4" && { rm -f "out/$id.mp4"; break; }
+                    sleep $((try * 10))
+                  done
+                fi
               else echo "::warning::$id duration $got < $want"; rm -f "out/$id.mp4"; fi
             else echo "::warning::$id render failed"; rm -f "out/$id.mp4"; fi
             rm -rf "pub/$id"
